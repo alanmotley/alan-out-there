@@ -103,6 +103,10 @@ jobs:
               print('Patreon access verified; there are no public posts to display.')
           source = source.replace('<figure class="poster-art"', lead + follow + '</div></section><figure class="poster-art"', 1)
           source = source.replace('</main>', card + '</main>', 1)
+          if '</head>' not in source:
+              raise SystemExit('Homepage head missing. Nothing was deployed.')
+          source = source.replace('</head>', '<link rel="icon" type="image/svg+xml" sizes="any" href="/favicon.svg">\n</head>', 1)
+          pathlib.Path('_site/favicon.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="30" fill="#135c4e"/><circle cx="33" cy="23" r="10" fill="#ffbf2e"/><path d="M13 38h38" fill="none" stroke="#ffbf2e" stroke-width="3" stroke-linecap="round"/><path d="M37 39c-11 3-14 6-10 8 3 2 8 4 7 12h13c1-9-7-13-13-15-2-1 4-3 9-5z" fill="#faf0d9"/></svg>', encoding='utf-8')
           f.write_text(source, encoding='utf-8')
           PY
       - uses: actions/upload-pages-artifact@v3
