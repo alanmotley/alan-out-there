@@ -1,0 +1,125 @@
+name: Latest public Patreon dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Deploy to the live site (leave off to test only)
+        type: boolean
+        default: false
+  schedule:
+    - cron: '23 */6 * * *'
+concurrency:
+  group: alan-out-there-pages
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify API access and build one public card
+        env:
+          PATREON_ACCESS_TOKEN: ${{ secrets.PATREON_ACCESS_TOKEN }}
+        run: |
+          mkdir -p _site
+          cp index.html _site/
+          for item in CNAME .nojekyll social assets robots.txt sitemap.xml favicon.ico; do
+            if [ -e "$item" ]; then cp -R "$item" _site/; fi
+          done
+          python3 - <<'PY'
+          import datetime as dt, html, json, os, pathlib, re
+          import urllib.error, urllib.parse as url, urllib.request as req
+          from zoneinfo import ZoneInfo
+
+          token = os.environ.get('PATREON_ACCESS_TOKEN')
+          if not token:
+              raise SystemExit('Missing GitHub Actions secret PATREON_ACCESS_TOKEN.')
+
+          class NoRedirect(req.HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  return None
+          route = '/api/oauth2/v2/campaigns/17314939/posts'
+          base = 'https://www.patreon.com' + route
+          next_page = base + '?' + url.urlencode({'fields[post]': 'title,published_at,url,is_public', 'page[count]': '50'})
+          opener = req.build_opener(NoRedirect)
+          visited, candidates = set(), []
+          now = dt.datetime.now(dt.timezone.utc)
+          try:
+              while next_page:
+                  parsed = url.urlsplit(next_page)
+                  if (parsed.scheme, parsed.netloc, parsed.path) != ('https', 'www.patreon.com', route) or next_page in visited or len(visited) >= 100:
+                      raise ValueError('Unexpected pagination')
+                  visited.add(next_page)
+                  request = req.Request(next_page, headers={'Authorization': 'Bearer ' + token, 'Accept': 'application/json', 'User-Agent': 'AlanOUTThere Public Dispatch Sync'})
+                  with opener.open(request, timeout=20) as response:
+                      page = json.load(response)
+                  if not isinstance(page.get('data'), list):
+                      raise ValueError('Unexpected response')
+                  for row in page['data']:
+                      a = row.get('attributes') or {}
+                      if row.get('type') != 'post' or a.get('is_public') is not True:
+                          continue
+                      title, stamp, address = (a.get(k) for k in ('title', 'published_at', 'url'))
+                      if not all(isinstance(x, str) and x.strip() for x in (title, stamp, address)):
+                          continue
+                      try:
+                          t = dt.datetime.fromisoformat(stamp.replace('Z', '+00:00'))
+                          link = url.urlsplit(url.urljoin(base, address))
+                      except ValueError:
+                          continue
+                      if not t.tzinfo or t > now or link.scheme != 'https' or link.netloc not in {'patreon.com', 'www.patreon.com'} or not re.fullmatch(r'/(?:[A-Za-z0-9_-]+/)?posts/[A-Za-z0-9_-]+/?', link.path):
+                          continue
+                      candidates.append((t, title.strip(), 'https://www.patreon.com' + link.path))
+                  more = (page.get('links') or {}).get('next')
+                  next_page = url.urljoin(base, more) if more else None
+          except urllib.error.HTTPError as e:
+              raise SystemExit(f'Patreon returned HTTP {e.code}. Nothing was deployed.') from None
+          except Exception as e:
+              raise SystemExit(f'Patreon sync failed ({type(e).__name__}). Nothing was deployed.') from None
+
+          f = pathlib.Path('_site/index.html')
+          source = f.read_text(encoding='utf-8')
+          if source.count('<figure class="poster-art"') != 1 or source.count('</main>') != 1 or source.count('</style>') != 1:
+              raise SystemExit('Expected homepage structure not found. Nothing was deployed.')
+          source = source.replace('travel, queer community, and finding home, told through essays, photography, and short films.', 'travel, community, and what makes a place feel like home, told through writing, photography, and film.')
+          style = '''.dispatch-lead{border-top:1px solid #135c4e38;padding:.8rem 1rem 1rem;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:.7rem 1.2rem}.dispatch-lead p{margin:0;font-weight:650}.dispatch-actions{display:flex;flex-wrap:wrap;gap:.55rem}.dispatch-button{display:inline-flex;align-items:center;min-height:44px;padding:.58rem .84rem;border-radius:.35rem;border:1px solid var(--teal);background:var(--teal);color:#fffaf0;font-weight:750;text-decoration:none;font-size:.9rem}.dispatch-button:hover{text-decoration:underline}.dispatch-button.secondary{color:var(--teal);background:transparent}.latest-dispatch{border-top:.28rem solid #b84920;background:#ffedbd;padding:clamp(1.25rem,4vw,3rem)}.latest-dispatch p{color:#8d391c;font-size:.78rem;font-weight:850;letter-spacing:.12em;text-transform:uppercase;margin:0}.latest-dispatch h2{font:800 clamp(2rem,4.5vw,3.6rem)/1.05 Georgia,serif;margin:.45rem 0 1rem}'''
+          source = source.replace('</style>', style + '</style>', 1)
+          follow = '<a class="dispatch-button secondary" href="https://www.patreon.com/c/alanoutthere">Follow on Patreon (free)</a>'
+          lead = '<section class="dispatch-lead" aria-label="Start here"><p>An independent road journal in words, photographs, and film.</p><div class="dispatch-actions">'
+          card = ''
+          if candidates:
+              published, title, address = max(candidates, key=lambda x: x[0])
+              day = published.astimezone(ZoneInfo('America/Los_Angeles')).date()
+              lead += '<a class="dispatch-button" href="#latest-dispatch">Read the latest dispatch</a>'
+              card = (f'<section class="latest-dispatch" id="latest-dispatch" aria-labelledby="dispatch-title"><p>Latest dispatch &middot; '
+                      f'<time datetime="{day.isoformat()}">{day.strftime("%B %d, %Y").replace(" 0", " ")}</time></p>'
+                      f'<h2 id="dispatch-title">{html.escape(title)}</h2><a class="dispatch-button" href="{html.escape(address, quote=True)}">Read the full dispatch (free)</a></section>')
+              print('Patreon access verified; built one public dispatch card.')
+          else:
+              print('Patreon access verified; there are no public posts to display.')
+          source = source.replace('<figure class="poster-art"', lead + follow + '</div></section><figure class="poster-art"', 1)
+          source = source.replace('</main>', card + '</main>', 1)
+          f.write_text(source, encoding='utf-8')
+          PY
+      - uses: actions/upload-pages-artifact@v3
+        if: github.event_name == 'schedule' || inputs.publish
+        with:
+          path: _site
+  deploy:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'schedule' || inputs.publish)
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish the verified site
+        id: deployment
+        uses: actions/deploy-pages@v4
